@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Fab 设备联机仿真网关 · 看板</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif; background: #0d1117; color: #e6edf3; }
+  header { padding: 16px 24px; border-bottom: 1px solid #21262d; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  header h1 { font-size: 18px; margin: 0; }
+  .badge { font-size: 12px; padding: 2px 8px; border-radius: 999px; background: #1f6feb33; color: #79c0ff; border: 1px solid #1f6feb55; }
+  main { padding: 20px 24px; display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); }
+  section { background: #161b22; border: 1px solid #21262d; border-radius: 8px; padding: 16px; }
+  h2 { font-size: 14px; margin: 0 0 12px; color: #8b949e; font-weight: 600; }
+  .cards { display: flex; gap: 12px; flex-wrap: wrap; }
+  .card { flex: 1; min-width: 120px; background: #0d1117; border: 1px solid #21262d; border-radius: 6px; padding: 10px 12px; }
+  .card .label { font-size: 12px; color: #8b949e; }
+  .card .value { font-size: 20px; font-weight: 700; margin-top: 4px; }
+  .ok { color: #3fb950; } .warn { color: #d29922; } .bad { color: #f85149; } .muted { color: #8b949e; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #21262d; }
+  th { color: #8b949e; font-weight: 500; }
+  button { background: #238636; border: none; color: #fff; padding: 6px 12px; border-radius: 6px; cursor: pointer; font-size: 13px; }
+  button:hover { filter: brightness(1.1); }
+  button.secondary { background: #30363d; }
+  button.danger { background: #da3633; }
+  button:disabled { opacity: .5; cursor: default; }
+  input, select { background: #0d1117; color: #e6edf3; border: 1px solid #30363d; border-radius: 6px; padding: 6px 8px; font-size: 13px; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 8px; }
+  .conn { font-weight: 700; }
+  #toast { position: fixed; bottom: 16px; right: 16px; background: #30363d; padding: 8px 14px; border-radius: 6px; opacity: 0; transition: opacity .2s; font-size: 13px; }
+  #toast.show { opacity: 1; }
+  .wide { grid-column: 1 / -1; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Fab 设备联机仿真网关</h1>
+  <span class="badge">虚拟设备仿真环境 · SECS/GEM (HSMS)</span>
+  <span id="wsState" class="muted">看板连接中…</span>
+</header>
+<main>
+  <section>
+    <h2>设备状态</h2>
+    <div class="cards">
+      <div class="card"><div class="label">HSMS 联机</div><div class="value" id="connVal">-</div></div>
+      <div class="card"><div class="label">设备状态</div><div class="value" id="devState">-</div></div>
+      <div class="card"><div class="label">设备型号</div><div class="value" id="modelVal" style="font-size:14px">-</div></div>
+    </div>
+    <p class="muted" style="font-size:12px;margin-top:10px">最近联机：<span id="handshakeVal">-</span></p>
+  </section>
+
+  <section>
+    <h2>仿真操作（模拟设备侧异常）</h2>
+    <div class="row">
+      <button class="danger" onclick="simDisconnect()">模拟通讯中断</button>
+      <button class="secondary" onclick="simAlarm()">触发设备报警</button>
+    </div>
+    <div class="row">
+      <select id="stateSelect">
+        <option>RUN</option><option>IDLE</option><option>DOWN</option><option>PM</option>
+      </select>
+      <button class="secondary" onclick="simState()">切换设备状态</button>
+    </div>
+    <p class="muted" style="font-size:12px">断线期间触发的报警会在重连后通过 S6F11 补传。</p>
+  </section>
+
+  <section>
+    <h2>Recipe 下发（S3F17 / S3F18）</h2>
+    <div class="row">
+      <input id="recipeId" placeholder="Recipe ID，如 RCP-ETCH-001" value="RCP-ETCH-001" />
+    </div>
+    <div class="row">
+      <input id="recipeParams" placeholder='参数 JSON，如 {"time":"60","temp":"350"}' value='{"time":"60","temp":"350"}' style="flex:1" />
+      <button onclick="downloadRecipe()">下发</button>
+    </div>
+  </section>
+
+  <section class="wide">
+    <h2>告警闭环</h2>
+    <table>
+      <thead><tr><th>告警 ID</th><th>代码</th><th>描述</th><th>级别</th><th>状态</th><th>触发时间</th><th>操作</th></tr></thead>
+      <tbody id="alarmBody"></tbody>
+    </table>
+  </section>
+
+  <section class="wide">
+    <h2>事件流（SQLite 持久化）</h2>
+    <table>
+      <thead><tr><th>事件 ID</th><th>类别</th><th>CEID</th><th>内容</th><th>时间</th></tr></thead>
+      <tbody id="eventBody"></tbody>
+    </table>
+  </section>
+
+  <section class="wide">
+    <h2>已下发 Recipe</h2>
+    <table>
+      <thead><tr><th>Recipe ID</th><th>参数</th><th>ACK</th><th>状态</th><th>时间</th></tr></thead>
+      <tbody id="recipeBody"></tbody>
+    </table>
+  </section>
+</main>
+<div id="toast"></div>
+<script>
+let snapshot = { alarms: [], events: [], recipes: [] };
+let ws;
+
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  setTimeout(() => el.classList.remove('show'), 2200);
+}
+
+function setConn(online) {
+  const el = document.getElementById('connVal');
+  el.textContent = online ? 'ONLINE' : 'OFFLINE';
+  el.className = 'value ' + (online ? 'ok' : 'bad');
+}
+
+function renderStatus(d) {
+  if (d.connected !== undefined) setConn(!!d.connected);
+  if (d.state !== undefined) {
+    const el = document.getElementById('devState');
+    el.textContent = d.state;
+    const cls = { RUN: 'ok', IDLE: 'muted', DOWN: 'bad', PM: 'warn' }[d.state] || 'muted';
+    el.className = 'value ' + cls;
+  }
+  if (d.device_model) document.getElementById('modelVal').textContent = d.device_model + (d.software_rev ? ' / ' + d.software_rev : '');
+  if (d.last_handshake) document.getElementById('handshakeVal').textContent = d.last_handshake;
+}
+
+function renderAlarms() {
+  const tbody = document.getElementById('alarmBody');
+  tbody.innerHTML = '';
+  for (const a of snapshot.alarms) {
+    const tr = document.createElement('tr');
+    const statusCls = { ACTIVE: 'bad', ACKNOWLEDGED: 'warn', RESOLVED: 'ok' }[a.status] || '';
+    tr.innerHTML = `<td>${a.alarm_id}</td><td>${a.code}</td><td>${a.description}</td><td>${a.severity}</td>
+      <td class="${statusCls}">${a.status}</td><td>${a.created_at || ''}</td><td></td>`;
+    const td = tr.lastElementChild;
+    if (a.status === 'ACTIVE') {
+      const b = document.createElement('button'); b.textContent = '确认'; b.onclick = () => alarmAction(a.alarm_id, 'ack'); td.appendChild(b);
+    } else if (a.status === 'ACKNOWLEDGED') {
+      const b = document.createElement('button'); b.className = 'secondary'; b.textContent = '解决'; b.onclick = () => alarmAction(a.alarm_id, 'resolve'); td.appendChild(b);
+    }
+    tbody.appendChild(tr);
+  }
+}
+
+function renderEvents() {
+  const tbody = document.getElementById('eventBody');
+  tbody.innerHTML = '';
+  for (const e of snapshot.events) {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td>${e.event_id}</td><td>${e.category}</td><td>${e.ceid ?? ''}</td>
+      <td style="font-size:12px">${JSON.stringify(e.fields || {})}</td><td>${e.created_at || ''}</td>`;
+    tbody.appendChild(tr);
+  }
+}
+
+function renderRecipes() {
+  const tbody = document.getElementById('recipeBody');
+  tbody.innerHTML = '';
+  for (const r of snapshot.recipes) {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td>${r.recipe_id}</td><td style="font-size:12px">${JSON.stringify(r.params)}</td>
+      <td>${r.ack_code}</td><td>${r.status}</td><td>${r.downloaded_at || ''}</td>`;
+    tbody.appendChild(tr);
+  }
+}
+
+function upsertAlarm(alarm) {
+  const idx = snapshot.alarms.findIndex(a => a.alarm_id === alarm.alarm_id);
+  if (idx >= 0) snapshot.alarms[idx] = alarm; else snapshot.alarms.unshift(alarm);
+  renderAlarms();
+}
+
+function upsertEvent(evt) {
+  if (snapshot.events.some(e => e.event_id === evt.event_id)) return;
+  snapshot.events.unshift({ ...evt, created_at: new Date().toLocaleString() });
+  snapshot.events = snapshot.events.slice(0, 100);
+  renderEvents();
+}
+
+function upsertRecipe(r) {
+  const idx = snapshot.recipes.findIndex(x => x.recipe_id === r.recipe_id);
+  if (idx >= 0) snapshot.recipes[idx] = r; else snapshot.recipes.unshift(r);
+  renderRecipes();
+}
+
+function connectWS() {
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  ws = new WebSocket(`${proto}://${location.host}/ws`);
+  ws.onopen = () => { document.getElementById('wsState').textContent = '看板已连接'; };
+  ws.onclose = () => { document.getElementById('wsState').textContent = '看板已断开，重连中…'; setTimeout(connectWS, 1500); };
+  ws.onmessage = (e) => {
+    const msg = JSON.parse(e.data);
+    if (msg.type === 'snapshot') {
+      snapshot.alarms = msg.data.alarms || [];
+      snapshot.events = msg.data.events || [];
+      snapshot.recipes = msg.data.recipes || [];
+      renderStatus(msg.data);
+      renderAlarms(); renderEvents(); renderRecipes();
+    } else if (msg.type === 'connection') {
+      setConn(msg.data.status === 'ONLINE');
+      toast('HSMS 连接：' + msg.data.status);
+    } else if (msg.type === 'device_state') {
+      renderStatus({ state: msg.data.state });
+    } else if (msg.type === 'alarm') {
+      upsertAlarm(msg.data);
+      if (msg.created) toast('新告警：' + msg.data.code);
+    } else if (msg.type === 'event') {
+      upsertEvent(msg.data);
+    } else if (msg.type === 'recipe') {
+      upsertRecipe(msg.data);
+    }
+  };
+}
+
+async function alarmAction(id, action) {
+  const res = await fetch(`/api/alarms/${id}/${action}`, { method: 'POST' });
+  const data = await res.json();
+  if (!res.ok) toast(data.detail || '操作失败'); else upsertAlarm(data);
+}
+
+async function simDisconnect() {
+  const res = await fetch('/api/simulate/disconnect', { method: 'POST' });
+  toast(res.ok ? '已断开设备连接，网关将自动重连' : '操作失败');
+}
+async function simAlarm() {
+  const res = await fetch('/api/simulate/alarm', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+  toast(res.ok ? '已触发虚拟设备报警' : '操作失败');
+}
+async function simState() {
+  const state = document.getElementById('stateSelect').value;
+  const res = await fetch('/api/simulate/state', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ state }) });
+  toast(res.ok ? '已切换设备状态为 ' + state : '操作失败');
+}
+async function downloadRecipe() {
+  let params = {};
+  try { params = JSON.parse(document.getElementById('recipeParams').value || '{}'); } catch (e) { toast('参数不是合法 JSON'); return; }
+  const recipe_id = document.getElementById('recipeId').value.trim();
+  if (!recipe_id) { toast('请输入 Recipe ID'); return; }
+  const res = await fetch('/api/recipes/download', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ recipe_id, params }) });
+  const data = await res.json();
+  if (!res.ok) { toast(data.detail || '下发失败'); return; }
+  upsertRecipe(data);
+  toast(`Recipe ${data.recipe_id} 下发结果：${data.status}（ACK=${data.ack_code}）`);
+}
+
+connectWS();
+fetch('/api/device/status').then(r => r.json()).then(renderStatus).catch(() => {});
+</script>
+</body>
+</html>

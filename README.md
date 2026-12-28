@@ -106,6 +106,11 @@ fab-equipment-gateway/
 └── tests/                   # 20 个测试（编解码 + 端到端 + REST 冒烟）
 ```
 
+## 文档
+
+- 架构设计（含 HSMS 时序、连接状态机、ER 图）：[docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)
+- 运维与演练 SOP（启动验证、联机异常排查、断线补传、报警闭环、Recipe 下发）：[docs/SOP.md](./docs/SOP.md)
+
 ## 命中 JD
 
 苏纳光电 / 长鑫存储 / 锐信仪器 JD 第一条：「设备联机异常、通讯中断、数据采集失败排查」。

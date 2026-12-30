@@ -50,13 +50,37 @@
       <div class="card"><div class="label">设备型号</div><div class="value" id="modelVal" style="font-size:14px">-</div></div>
     </div>
     <p class="muted" style="font-size:12px;margin-top:10px">最近联机：<span id="handshakeVal">-</span></p>
+    <p class="muted" style="font-size:12px;margin-top:2px">
+      最近探活：<span id="pingVal">-</span> · 时钟偏差：<span id="offsetVal">-</span> · 最近同步：<span id="syncVal">-</span><br/>
+      最近错误：<span id="errVal">-</span>
+    </p>
+  </section>
+
+  <section>
+    <h2>链路与协议指标（/api/metrics）</h2>
+    <div class="cards">
+      <div class="card"><div class="label">帧 TX / RX</div><div class="value" id="mFrames" style="font-size:16px">-</div></div>
+      <div class="card"><div class="label">超时次数</div><div class="value" id="mTimeouts">-</div></div>
+      <div class="card"><div class="label">重连 / 尝试</div><div class="value" id="mReconnect" style="font-size:16px">-</div></div>
+    </div>
+    <div class="cards" style="margin-top:10px">
+      <div class="card"><div class="label">Linktest / 失败</div><div class="value" id="mLinktest" style="font-size:16px">-</div></div>
+      <div class="card"><div class="label">心跳 / 失败</div><div class="value" id="mHeartbeat" style="font-size:16px">-</div></div>
+      <div class="card"><div class="label">设备 outbox</div><div class="value" id="mOutbox">-</div></div>
+    </div>
+    <p class="muted" style="font-size:12px;margin-top:10px">补传去重次数：<span id="mDup">-</span> · 已入库事件：<span id="mEvents">-</span> · 已创建告警：<span id="mAlarms">-</span></p>
   </section>
 
   <section>
     <h2>仿真操作（模拟设备侧异常）</h2>
     <div class="row">
       <button class="danger" onclick="simDisconnect()">模拟通讯中断</button>
-      <button class="secondary" onclick="simAlarm()">触发设备报警</button>
+      <button class="secondary" onclick="simAlarm('s6f11')">触发设备报警（S6F11）</button>
+    </div>
+    <div class="row">
+      <button class="secondary" onclick="simAlarm('s5f1')">触发设备报警（S5F1）</button>
+      <button class="secondary" onclick="pingDevice()">S1F1 探活</button>
+      <button class="secondary" onclick="syncTime()">S2F17 时间同步</button>
     </div>
     <div class="row">
       <select id="stateSelect">
@@ -64,7 +88,7 @@
       </select>
       <button class="secondary" onclick="simState()">切换设备状态</button>
     </div>
-    <p class="muted" style="font-size:12px">断线期间触发的报警会在重连后通过 S6F11 补传。</p>
+    <p class="muted" style="font-size:12px">断线期间触发的事件/报警会进入 outbox，重连后经 S6F11 / S5F1 按序补传并幂等去重。</p>
   </section>
 
   <section>
@@ -230,10 +254,46 @@ async function simDisconnect() {
   const res = await fetch('/api/simulate/disconnect', { method: 'POST' });
   toast(res.ok ? '已断开设备连接，网关将自动重连' : '操作失败');
 }
-async function simAlarm() {
-  const res = await fetch('/api/simulate/alarm', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-  toast(res.ok ? '已触发虚拟设备报警' : '操作失败');
+async function simAlarm(channel = 's6f11') {
+  const res = await fetch('/api/simulate/alarm', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ channel }),
+  });
+  toast(res.ok ? `已触发虚拟设备报警（${channel.toUpperCase()}）` : '操作失败');
 }
+async function pingDevice() {
+  const res = await fetch('/api/device/ping', { method: 'POST' });
+  const data = await res.json();
+  toast(res.ok ? `S1F1/S1F2 探活成功：${data.mdln}（${data.latency_ms} ms）` : (data.detail || '探活失败'));
+  refreshMetrics();
+}
+async function syncTime() {
+  const res = await fetch('/api/device/time-sync', { method: 'POST' });
+  const data = await res.json();
+  toast(res.ok ? `S2F17/S2F18 时间同步完成，偏差 ${data.offset_seconds ?? '-'}s` : (data.detail || '时间同步失败'));
+  refreshMetrics();
+}
+async function refreshMetrics() {
+  try {
+    const m = await (await fetch('/api/metrics')).json();
+    const t = m.totals || {}, l = m.link || {};
+    const sum = k => (t[k] || 0) + (l[k] || 0);
+    document.getElementById('mFrames').textContent = `${sum('tx_frames')} / ${sum('rx_frames')}`;
+    document.getElementById('mTimeouts').textContent = sum('timeouts');
+    document.getElementById('mReconnect').textContent = `${m.reconnect_count ?? 0} / ${m.connection_attempts ?? 0}`;
+    document.getElementById('mLinktest').textContent = `${m.linktest_count ?? 0} / ${m.linktest_failures ?? 0}`;
+    document.getElementById('mHeartbeat').textContent = `${m.heartbeat_count ?? 0} / ${m.heartbeat_failures ?? 0}`;
+    document.getElementById('mOutbox').textContent = m.outbox_pending ?? 0;
+    document.getElementById('mDup').textContent = m.backfill_duplicates ?? 0;
+    document.getElementById('mEvents').textContent = m.events_ingested ?? 0;
+    document.getElementById('mAlarms').textContent = m.alarms_created ?? 0;
+    document.getElementById('pingVal').textContent = m.last_ping_at ? `${m.last_ping_at}（${m.last_ping_latency_ms ?? '-'} ms）` : '-';
+    document.getElementById('offsetVal').textContent = m.clock_offset_seconds != null ? `${m.clock_offset_seconds}s` : '-';
+    document.getElementById('syncVal').textContent = m.last_time_sync || '-';
+    document.getElementById('errVal').textContent = m.last_error || '-';
+  } catch (e) { /* 忽略看板轮询异常 */ }
+}
+setInterval(refreshMetrics, 3000);
 async function simState() {
   const state = document.getElementById('stateSelect').value;
   const res = await fetch('/api/simulate/state', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ state }) });
@@ -252,6 +312,7 @@ async function downloadRecipe() {
 }
 
 connectWS();
+refreshMetrics();
 fetch('/api/device/status').then(r => r.json()).then(renderStatus).catch(() => {});
 </script>
 </body>

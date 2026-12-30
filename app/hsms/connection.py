@@ -54,6 +54,13 @@ class HsmsLink:
         self.on_data = on_data
         self.on_close = on_close
         self.established = False
+        self.stats: dict[str, int] = {
+            "tx_frames": 0,
+            "rx_frames": 0,
+            "tx_data": 0,
+            "rx_data": 0,
+            "timeouts": 0,
+        }
         self._pending: dict[int, _Pending] = {}
         self._next_sys = 0
         self._write_lock = asyncio.Lock()
@@ -117,6 +124,9 @@ class HsmsLink:
                 raise ConnectionError("HSMS 连接已关闭")
             self.writer.write(frame.encode())
             await self.writer.drain()
+        self.stats["tx_frames"] += 1
+        if frame.header.stype == STYPE_DATA:
+            self.stats["tx_data"] += 1
 
     async def _read_loop(self) -> None:
         try:
@@ -141,8 +151,10 @@ class HsmsLink:
 
     async def _handle_frame(self, frame: HsmsFrame) -> None:
         header = frame.header
+        self.stats["rx_frames"] += 1
 
         if header.stype == STYPE_DATA:
+            self.stats["rx_data"] += 1
             pending = self._pending.get(header.system_bytes)
             if (
                 pending is not None
@@ -250,7 +262,11 @@ class HsmsLink:
                 )
             )
             await self._send_frame(frame)
-            rsp = await asyncio.wait_for(fut, timeout=timeout)
+            try:
+                rsp = await asyncio.wait_for(fut, timeout=timeout)
+            except asyncio.TimeoutError:
+                self.stats["timeouts"] += 1
+                raise
             if rsp.header.function != 0:
                 raise ConnectionError(f"HSMS Select 被拒绝，状态码 {rsp.header.function}")
         finally:
@@ -270,7 +286,11 @@ class HsmsLink:
                 )
             )
             await self._send_frame(frame)
-            await asyncio.wait_for(fut, timeout=timeout)
+            try:
+                await asyncio.wait_for(fut, timeout=timeout)
+            except asyncio.TimeoutError:
+                self.stats["timeouts"] += 1
+                raise
         finally:
             self._pending.pop(sys_bytes, None)
 
@@ -317,7 +337,11 @@ class HsmsLink:
         )
         try:
             await self.send_data(stream, function, body, w_bit=True, p_bit=True, system_bytes=sys_bytes)
-            frame = await asyncio.wait_for(fut, timeout=timeout)
+            try:
+                frame = await asyncio.wait_for(fut, timeout=timeout)
+            except asyncio.TimeoutError:
+                self.stats["timeouts"] += 1
+                raise
             return self._to_message(frame)
         finally:
             self._pending.pop(sys_bytes, None)

@@ -30,6 +30,8 @@ class Settings:
     event_interval: float = 3.0
     reconnect_delay: float = 0.5
     request_timeout: float = 5.0
+    linktest_interval: float = 15.0
+    heartbeat_interval: float = 30.0
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -40,6 +42,8 @@ class Settings:
             event_interval=float(os.getenv("GATEWAY_EVENT_INTERVAL", "3.0")),
             reconnect_delay=float(os.getenv("GATEWAY_RECONNECT_DELAY", "0.5")),
             request_timeout=float(os.getenv("GATEWAY_REQUEST_TIMEOUT", "5.0")),
+            linktest_interval=float(os.getenv("GATEWAY_LINKTEST_INTERVAL", "15.0")),
+            heartbeat_interval=float(os.getenv("GATEWAY_HEARTBEAT_INTERVAL", "30.0")),
         )
 
 
@@ -52,6 +56,7 @@ class SimulateAlarmRequest(BaseModel):
     code: Optional[str] = None
     description: Optional[str] = None
     severity: Optional[str] = None
+    channel: str = "s6f11"  # s6f11 事件报警 / s5f1 标准报警上报
 
 
 class SimulateStateRequest(BaseModel):
@@ -78,6 +83,8 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             port=port,
             reconnect_delay=settings.reconnect_delay,
             request_timeout=settings.request_timeout,
+            linktest_interval=settings.linktest_interval,
+            heartbeat_interval=settings.heartbeat_interval,
         )
         gateway_holder["instance"] = gateway
         await gateway.start()
@@ -94,7 +101,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
     app = FastAPI(
         title="Fab Equipment Gateway（虚拟设备仿真环境）",
-        version="0.2.0",
+        version="0.3.0",
         lifespan=lifespan,
     )
 
@@ -110,6 +117,11 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     async def device_status():
         states = await store.get_states()
         gateway = gateway_holder.get("instance")
+        offset_raw = states.get("clock_offset_seconds")
+        try:
+            clock_offset = float(offset_raw) if offset_raw is not None else None
+        except ValueError:
+            clock_offset = None
         return {
             "connected": bool(gateway and gateway.connected),
             "connection": states.get("connection", "OFFLINE"),
@@ -117,8 +129,45 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             "device_model": states.get("device_model"),
             "software_rev": states.get("software_rev"),
             "last_handshake": states.get("last_handshake"),
+            "last_ping_at": states.get("last_ping_at"),
+            "device_time": states.get("device_time"),
+            "last_time_sync": states.get("last_time_sync"),
+            "clock_offset_seconds": clock_offset,
+            "outbox_pending": device.outbox_size,
             "simulated": True,
         }
+
+    @app.post("/api/device/ping")
+    async def ping_device():
+        gateway = gateway_holder.get("instance")
+        if gateway is None:
+            raise HTTPException(status_code=503, detail="网关尚未启动")
+        try:
+            return await gateway.ping()
+        except ConnectionError as exc:
+            raise HTTPException(status_code=503, detail=str(exc))
+        except TimeoutError:
+            raise HTTPException(status_code=504, detail="设备应答超时（S1F2）")
+
+    @app.post("/api/device/time-sync")
+    async def sync_device_time():
+        gateway = gateway_holder.get("instance")
+        if gateway is None:
+            raise HTTPException(status_code=503, detail="网关尚未启动")
+        try:
+            return await gateway.sync_time()
+        except ConnectionError as exc:
+            raise HTTPException(status_code=503, detail=str(exc))
+        except TimeoutError:
+            raise HTTPException(status_code=504, detail="设备应答超时（S2F18）")
+
+    @app.get("/api/metrics")
+    async def gateway_metrics():
+        gateway = gateway_holder.get("instance")
+        metrics = await gateway.metrics() if gateway is not None else {"connected": False}
+        metrics["outbox_pending"] = device.outbox_size
+        metrics["simulated"] = True
+        return metrics
 
     @app.get("/api/events")
     async def list_events(
@@ -173,8 +222,12 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     @app.post("/api/simulate/alarm")
     async def simulate_alarm(payload: Optional[SimulateAlarmRequest] = None):
         payload = payload or SimulateAlarmRequest()
-        event_id = device.raise_alarm(payload.code, payload.description, payload.severity)
-        return {"ok": True, "event_id": event_id}
+        if payload.channel not in {"s6f11", "s5f1"}:
+            raise HTTPException(status_code=400, detail="channel 仅支持 s6f11 或 s5f1")
+        event_id = device.raise_alarm(
+            payload.code, payload.description, payload.severity, channel=payload.channel
+        )
+        return {"ok": True, "event_id": event_id, "channel": payload.channel}
 
     @app.post("/api/simulate/state")
     async def simulate_state(payload: SimulateStateRequest):

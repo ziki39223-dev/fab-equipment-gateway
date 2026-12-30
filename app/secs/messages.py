@@ -1,4 +1,4 @@
-"""SECS-II 消息模型，以及本项目用到的 S1F13/S6F11/S3F17 报文构造与解析。"""
+"""SECS-II 消息模型，以及本项目用到的 S1F1/S1F13/S2F17/S3F17/S5F1/S6F11 报文构造与解析。"""
 
 from __future__ import annotations
 
@@ -9,6 +9,11 @@ from app.secs.items import A, B, Item, L, U4
 
 CEID_ALARM = 1001
 CEID_STATE = 1002
+
+# S5F1 ALCD：bit7=1 表示报警置位，低 7 位在仿真中编码严重级别（1=WARNING, 2=CRITICAL）
+ALCD_ALARM_SET = 0x80
+ALCD_SEVERITY_CODES = {"WARNING": 1, "CRITICAL": 2}
+ALCD_SEVERITY_BY_CODE = {v: k for k, v in ALCD_SEVERITY_CODES.items()}
 
 
 @dataclass
@@ -44,6 +49,72 @@ def _to_int(item: Item) -> int:
     if isinstance(item.value, int):
         return item.value
     raise ValueError(f"无法把 {item.fmt} 转为整数")
+
+
+# ---------- S1F1 / S1F2 Are You There（应用层探活） ----------
+
+def s1f1_body() -> Item:
+    return L()
+
+
+def s1f2_body(mdln: str, softrev: str) -> Item:
+    return L(A(mdln), A(softrev))
+
+
+def parse_s1f2(body: Item | None) -> tuple[str, str]:
+    if body is None or body.fmt != "L" or len(body.value) < 2:
+        raise ValueError("S1F2 报文格式错误")
+    mdln_item, softrev_item = body.value[0], body.value[1]
+    if mdln_item.fmt != "A" or softrev_item.fmt != "A":
+        raise ValueError("S1F2 MDLN/SOFTREV 格式错误")
+    return mdln_item.value, softrev_item.value
+
+
+# ---------- S2F17 / S2F18 设备时间同步 ----------
+
+def s2f17_body() -> Item:
+    return L()
+
+
+def s2f18_body(timestamp: str) -> Item:
+    return A(timestamp)
+
+
+def parse_s2f18(body: Item | None) -> str:
+    if body is None or body.fmt != "A" or not body.value:
+        raise ValueError("S2F18 报文格式错误")
+    return body.value
+
+
+# ---------- S5F1 / S5F2 标准报警上报 ----------
+
+def s5f1_body(alcd: int, alid: int, altx: str) -> Item:
+    return L(B(bytes([alcd & 0xFF])), U4(alid), A(altx))
+
+
+def parse_s5f1(body: Item | None) -> dict[str, Any]:
+    if body is None or body.fmt != "L" or len(body.value) < 3:
+        raise ValueError("S5F1 报文格式错误")
+    alcd = _to_int(body.value[0])
+    alid = _to_int(body.value[1])
+    altx_item = body.value[2]
+    if altx_item.fmt != "A":
+        raise ValueError("S5F1 ALTX 格式错误")
+    return {
+        "alcd": alcd,
+        "alarm_set": bool(alcd & ALCD_ALARM_SET),
+        "severity": ALCD_SEVERITY_BY_CODE.get(alcd & 0x7F, "WARNING"),
+        "alid": alid,
+        "altx": altx_item.value,
+    }
+
+
+def s5f2_body(ack: int = 0) -> Item:
+    return B(bytes([ack & 0xFF]))
+
+
+def parse_s5f2(body: Item | None) -> int:
+    return parse_s6f12(body)
 
 
 # ---------- S1F13 / S1F14 联机 ----------

@@ -9,19 +9,25 @@ import asyncio
 import logging
 import random
 from collections import OrderedDict
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Any, Optional
 
 from app.hsms.connection import HsmsLink
 from app.secs.items import A, Item
 from app.secs.messages import (
+    ALCD_ALARM_SET,
+    ALCD_SEVERITY_CODES,
     CEID_ALARM,
     CEID_STATE,
     SecsMessage,
     parse_s3f17,
     parse_s6f12,
     s1f14_body,
+    s1f2_body,
+    s2f18_body,
     s3f18_body,
+    s5f1_body,
     s6f11_body,
 )
 
@@ -62,11 +68,13 @@ class VirtualDevice:
         self.mdln = mdln
         self.softrev = softrev
         self.event_interval = event_interval
+        self.clock_offset_seconds = 0.0
         self.state = DeviceState.IDLE
         self.recipes: dict[str, dict[str, Any]] = {}
         self._links: list[HsmsLink] = []
         self._established_links: list[HsmsLink] = []
-        self._outbox: "OrderedDict[str, Item]" = OrderedDict()
+        # outbox 条目：(stream, function, body)，支持 S6F11 事件与 S5F1 报警双通道补传
+        self._outbox: "OrderedDict[str, tuple[int, int, Item]]" = OrderedDict()
         self._outbox_wakeup = asyncio.Event()
         self._event_seq = 0
         self._alarm_seq = 0
@@ -98,6 +106,10 @@ class VirtualDevice:
         if self._server is not None:
             self._server.close()
             self._server = None
+
+    @property
+    def outbox_size(self) -> int:
+        return len(self._outbox)
 
     async def resume_listening(self) -> int:
         return await self.start()
@@ -158,6 +170,15 @@ class VirtualDevice:
                     self._established_links.append(link)
                 self._emit_state(prev=None)
                 self._ensure_sender()
+            elif msg.stream == 1 and msg.function == 1:
+                # S1F1 Are You There -> S1F2（MDLN/SOFTREV）
+                await link.reply(msg, 2, s1f2_body(self.mdln, self.softrev))
+            elif msg.stream == 2 and msg.function == 17:
+                # S2F17 时间请求 -> S2F18（设备时间 = 主机 UTC + 仿真时钟偏差）
+                device_now = datetime.now(timezone.utc) + timedelta(
+                    seconds=self.clock_offset_seconds
+                )
+                await link.reply(msg, 18, s2f18_body(device_now.isoformat(timespec="seconds")))
             elif msg.stream == 3 and msg.function == 17:
                 data = parse_s3f17(msg.body)
                 self.recipes[data["ppid"]] = {
@@ -194,7 +215,14 @@ class VirtualDevice:
 
     def _emit(self, ceid: int, items: list[Item]) -> str:
         event_id = self._next_event_id()
-        self._outbox[event_id] = s6f11_body(event_id, ceid, items)
+        self._outbox[event_id] = (6, 11, s6f11_body(event_id, ceid, items))
+        self._outbox_wakeup.set()
+        self._ensure_sender()
+        return event_id
+
+    def _emit_s5f1(self, alarm_id: str, alcd: int, alid: int, altx: str) -> str:
+        event_id = self._next_event_id()
+        self._outbox[event_id] = (5, 1, s5f1_body(alcd, alid, altx))
         self._outbox_wakeup.set()
         self._ensure_sender()
         return event_id
@@ -215,15 +243,16 @@ class VirtualDevice:
                     except asyncio.TimeoutError:
                         pass
                     continue
-                event_id, body = next(iter(self._outbox.items()))
+                event_id, (stream, function, body) = next(iter(self._outbox.items()))
                 try:
-                    reply = await link.request(6, 11, body, timeout=5.0)
+                    reply = await link.request(stream, function, body, timeout=5.0)
                 except asyncio.CancelledError:
                     raise
                 except Exception:
                     # 断线/超时：保留 outbox，等待重连后补传
                     await asyncio.sleep(0.05)
                     continue
+                # S6F11 -> S6F12，S5F1 -> S5F2，ACK 体均为单字节 B
                 ack = parse_s6f12(reply.body)
                 if ack == 0:
                     self._outbox.pop(event_id, None)
@@ -237,6 +266,7 @@ class VirtualDevice:
         code: Optional[str] = None,
         description: Optional[str] = None,
         severity: Optional[str] = None,
+        channel: str = "s6f11",
     ) -> str:
         if code is None:
             code, default_desc, default_sev = self._rng.choice(ALARM_CATALOG)
@@ -248,6 +278,12 @@ class VirtualDevice:
             severity = severity or (entry[2] if entry else "WARNING")
         self._alarm_seq += 1
         alarm_id = f"ALM-{self._alarm_seq:04d}"
+        if channel == "s5f1":
+            # 标准报警上报：ALCD = 0x80 | 严重级别码，ALTX = "CODE | DESCRIPTION"
+            alcd = ALCD_ALARM_SET | ALCD_SEVERITY_CODES.get(severity, 1)
+            return self._emit_s5f1(alarm_id, alcd, self._alarm_seq, f"{code} | {description}")
+        if channel != "s6f11":
+            raise ValueError(f"不支持的报警通道：{channel}")
         items = [
             A("ALARM_ID"),
             A(alarm_id),
